@@ -1,0 +1,20 @@
+[Unit]
+Description=wa-markov-bot WhatsApp Markov bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=wa-markov
+Group=wa-markov
+WorkingDirectory=/opt/wa-markov-bot
+EnvironmentFile=/etc/wa-markov-bot.env
+ExecStart=/usr/bin/node main.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
