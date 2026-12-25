@@ -8,6 +8,7 @@ A WhatsApp group chatbot that learns word transitions from group messages and so
 
 - Works only in WhatsApp **groups**. DMs, status, broadcasts, and channels are ignored.
 - Groups are opt-in. Only enabled groups learn or receive automatic messages.
+- When a group is enabled with `!markov groups add`, the bot imports recent group history from WhatsApp Web (up to `MAX_MESSAGES_PER_GROUP` messages) so it can work right away.
 - Every command except `help` requires a **group admin**. There is no owner account or owner-only command.
 - The prefix is defined by `COMMAND_PREFIX` in `src/config.js` and defaults to `!markov`.
 - Default automatic reply probability: `5%` per eligible incoming message.
@@ -15,7 +16,7 @@ A WhatsApp group chatbot that learns word transitions from group messages and so
 | Command                       | Effect                                                                                 |
 | ----------------------------- | -------------------------------------------------------------------------------------- |
 | `!markov help`                | Show all commands (available to everyone)                                              |
-| `!markov groups add`          | Enable this group; resumes from saved history if present                               |
+| `!markov groups add`          | Enable this group, importing recent history; resumes from saved history if present     |
 | `!markov groups remove`       | Disable this group; saved history is kept                                              |
 | `!markov trigger`             | Generate and send one message now                                                      |
 | `!markov probability`         | Show this group's automatic trigger probability                                        |
@@ -38,7 +39,9 @@ $DATA_DIR/
 
 Each group has its own SQLite database; messages are never mixed between groups. Duplicate WhatsApp message IDs are ignored.
 
-`MAX_MESSAGES_PER_GROUP` caps stored inbound messages per group (default `2000`). When the cap is exceeded, the oldest messages are deleted in batches and that group's in-memory Markov model is rebuilt. On restart, enabled groups are restored by replaying their retained messages.
+On `groups add`, the bot tries to fetch up to `MAX_MESSAGES_PER_GROUP` recent messages from WhatsApp Web, skipping commands, blank messages, and its own messages. Imported messages are stored through the same duplicate filtering and cap. Available history depends on WhatsApp Web sync; if the fetch fails, the group is still enabled and learns from new messages.
+
+`MAX_MESSAGES_PER_GROUP` caps stored inbound messages per group (default `2000`) and limits history import. When the cap is exceeded, the oldest messages are deleted in batches and that group's in-memory Markov model is rebuilt. On restart, enabled groups are restored by replaying their retained messages.
 
 `groups remove` disables learning and automatic replies without deleting data. `reset confirm` deletes the group's database file, clearing all stored messages and learned context.
 
@@ -50,7 +53,7 @@ Data is stored unencrypted; protect the data directory with OS permissions (the 
 | --------------------------- | ---------------- | ------------------------------------------------------------- |
 | `DATA_DIR`                  | `./data`         | SQLite databases and WhatsApp Web version cache               |
 | `AUTH_DIR`                  | `./.wwebjs_auth` | `LocalAuth` session directory                                 |
-| `MAX_MESSAGES_PER_GROUP`    | `2000`           | Maximum retained inbound messages per group                   |
+| `MAX_MESSAGES_PER_GROUP`    | `2000`           | Maximum retained inbound messages and history import limit    |
 | `PUPPETEER_EXECUTABLE_PATH` | unset            | Chromium/Chrome executable; required in Docker, useful in Nix |
 
 Requirements: **Node.js 24+** and Chromium/Chrome. On first start (or after logout), scan the QR code printed in the logs via WhatsApp → Linked devices.

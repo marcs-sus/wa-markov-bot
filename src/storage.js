@@ -144,23 +144,58 @@ class GroupStore {
     return Number(this.statements.countMessages.get().total)
   }
 
-  addMessage({ waId, body, ts }) {
+  addMessage(message) {
+    const prepared = this.#prepareMessage(message)
+    if (!prepared) return { inserted: false, pruned: 0 }
+
+    const result = this.#insertPrepared([prepared])
+    return { inserted: result.inserted > 0, pruned: result.pruned }
+  }
+
+  addMessages(messages) {
+    if (!Array.isArray(messages)) {
+      throw new TypeError('messages must be an array')
+    }
+
+    const prepared = []
+    for (const message of messages) {
+      const item = this.#prepareMessage(message)
+      if (item) prepared.push(item)
+    }
+
+    return this.#insertPrepared(prepared)
+  }
+
+  #prepareMessage({ waId, body, ts }) {
     if (typeof waId !== 'string' || waId.length === 0) {
       throw new Error('waId is required')
     }
     if (typeof body !== 'string' || body.trim() === '') {
-      return { inserted: false, pruned: 0 }
+      return null
     }
 
-    const timestamp = Number.isFinite(ts)
-      ? Math.trunc(ts)
-      : Math.floor(Date.now() / 1000)
+    return {
+      waId,
+      body,
+      ts: Number.isFinite(ts) ? Math.trunc(ts) : Math.floor(Date.now() / 1000),
+    }
+  }
+
+  #insertPrepared(messages) {
+    if (messages.length === 0) return { inserted: 0, pruned: 0 }
 
     return runInTransaction(this.db, () => {
-      const result = this.statements.insertMessage.run(waId, body, timestamp)
-      if (Number(result.changes) === 0) {
-        return { inserted: false, pruned: 0 }
+      let inserted = 0
+      for (const message of messages) {
+        const result = this.statements.insertMessage.run(
+          message.waId,
+          message.body,
+          message.ts
+        )
+        inserted += Number(result.changes)
       }
+
+      if (inserted === 0) return { inserted: 0, pruned: 0 }
 
       const total = this.count()
       let pruned = 0
@@ -173,7 +208,7 @@ class GroupStore {
         pruned = deleteCount
       }
 
-      return { inserted: true, pruned }
+      return { inserted, pruned }
     })
   }
 
@@ -383,6 +418,11 @@ export class Storage {
   appendMessage(groupId, message) {
     const group = this.#requireGroup(groupId)
     return this.#getGroupStore(group).addMessage(message)
+  }
+
+  appendMessages(groupId, messages) {
+    const group = this.#requireGroup(groupId)
+    return this.#getGroupStore(group).addMessages(messages)
   }
 
   loadMessages(groupId) {

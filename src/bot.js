@@ -189,22 +189,96 @@ export class MarkovBot {
       return
     }
 
-    const model = this.#rebuildModel(groupId)
+    let model = this.#rebuildModel(groupId)
     this.models.set(groupId, model)
+    const previousCount = model.stats().messages
+    const history = await this.#importRecentMessages(groupId)
+
+    if (history.inserted > 0) {
+      model = this.#rebuildModel(groupId)
+      this.models.set(groupId, model)
+    }
 
     if (result.status === 'resumed') {
-      const count = model.stats().messages
+      if (history.error) {
+        await message.reply(
+          previousCount > 0
+            ? `Group enabled again. Restored ${pluralize(previousCount, 'saved message')}, but recent messages could not be read from WhatsApp.`
+            : 'Group enabled again, but recent messages could not be read from WhatsApp.'
+        )
+      } else if (history.inserted > 0) {
+        await message.reply(
+          previousCount > 0
+            ? `Group enabled again. Restored ${pluralize(previousCount, 'saved message')} and imported ${pluralize(history.inserted, 'recent message')}.`
+            : `Group enabled again. Imported ${pluralize(history.inserted, 'recent message')}.`
+        )
+      } else {
+        await message.reply(
+          previousCount > 0
+            ? `Group enabled again. Restored ${pluralize(previousCount, 'saved message')}.`
+            : 'Group enabled again.'
+        )
+      }
+      return
+    }
+
+    const probability = formatProbability(result.group.probability)
+    if (history.error) {
       await message.reply(
-        count > 0
-          ? `Group enabled again. Restored ${pluralize(count, 'saved message')}.`
-          : 'Group enabled again.'
+        `Group enabled. Could not read recent messages from WhatsApp. I will learn from messages here, with a ${probability} chance to reply automatically.`
+      )
+      return
+    }
+
+    if (history.inserted > 0) {
+      await message.reply(
+        `Group enabled. Imported ${pluralize(history.inserted, 'recent message')}. I will learn from messages here, with a ${probability} chance to reply automatically.`
       )
       return
     }
 
     await message.reply(
-      `Group enabled. I will learn from messages here, with a ${formatProbability(result.group.probability)} chance to reply automatically.`
+      `Group enabled. I will learn from messages here, with a ${probability} chance to reply automatically.`
     )
+  }
+
+  async #importRecentMessages(groupId) {
+    try {
+      const chat = await this.client.getChatById(groupId)
+      if (!chat?.isGroup || typeof chat.fetchMessages !== 'function') {
+        throw new Error('Group chat history is unavailable')
+      }
+
+      const history = await chat.fetchMessages({
+        limit: this.config.maxMessagesPerGroup,
+        fromMe: false,
+      })
+
+      const messages = []
+      for (const item of Array.isArray(history) ? history : []) {
+        if (!item || item.fromMe) continue
+        const body = typeof item.body === 'string' ? item.body : ''
+        if (body.trim() === '') continue
+        if (parseCommand(body, this.config.commandPrefix)) continue
+        const waId = messageId(item)
+        if (!waId) continue
+        messages.push({
+          waId,
+          body,
+          ts: unixSeconds(item.timestamp),
+        })
+      }
+
+      if (messages.length === 0) return { inserted: 0, error: false }
+      const result = this.storage.appendMessages(groupId, messages)
+      return { inserted: result.inserted, error: false }
+    } catch (error) {
+      this.logger.warn(
+        `Failed to import recent messages for ${groupId}:`,
+        error
+      )
+      return { inserted: 0, error: true }
+    }
   }
 
   async #handleTriggerCommand(message, groupId, args, prefix) {

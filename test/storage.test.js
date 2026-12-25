@@ -181,6 +181,39 @@ test('oldest messages are pruned in batches once the cap is exceeded', (t) => {
   )
 })
 
+test('a message batch deduplicates, skips blanks, and enforces the cap once', (t) => {
+  const storage = openStorage(t, createDataDir(t), {
+    maxMessagesPerGroup: 4,
+    pruneBatchSize: 2,
+  })
+  storage.addGroup(GROUP_ONE)
+  addMessages(storage, GROUP_ONE, ['existing'])
+
+  const result = storage.appendMessages(GROUP_ONE, [
+    { waId: 'wa-1', body: 'duplicate', ts: 2 },
+    { waId: 'batch-1', body: 'first', ts: 3 },
+    { waId: 'batch-blank', body: '   ', ts: 4 },
+    { waId: 'batch-1', body: 'duplicate in batch', ts: 5 },
+    { waId: 'batch-2', body: 'second', ts: 6 },
+    { waId: 'batch-3', body: 'third', ts: 7 },
+    { waId: 'batch-4', body: 'fourth', ts: 8 },
+  ])
+
+  assert.deepEqual(result, { inserted: 4, pruned: 2 })
+  assert.deepEqual(
+    storage.loadMessages(GROUP_ONE).map((message) => message.body),
+    ['second', 'third', 'fourth']
+  )
+  assert.deepEqual(
+    storage.appendMessages(GROUP_ONE, [
+      { waId: 'batch-2', body: 'second', ts: 9 },
+      { waId: 'batch-5', body: '   ', ts: 10 },
+    ]),
+    { inserted: 0, pruned: 0 }
+  )
+  assert.equal(storage.getMessageCount(GROUP_ONE), 3)
+})
+
 test('messages and group settings survive reopen and honor a lower cap', (t) => {
   const dataDir = createDataDir(t)
   const first = openStorage(t, dataDir)

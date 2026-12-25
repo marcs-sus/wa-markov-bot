@@ -92,8 +92,19 @@ function createWorld(t, options = {}) {
     return message
   }
 
-  const addChat = (groupId, participants) => {
-    client.chats.set(groupId, { isGroup: true, participants })
+  const addChat = (groupId, participants, history = []) => {
+    const chat = {
+      isGroup: true,
+      participants,
+      history,
+      fetchCalls: [],
+      async fetchMessages(options) {
+        this.fetchCalls.push(options)
+        return this.history
+      },
+    }
+    client.chats.set(groupId, chat)
+    return chat
   }
 
   return { config, storage, client, bot, makeMessage, addChat }
@@ -103,12 +114,17 @@ function addStandardChat(
   world,
   groupId = GROUP_A,
   adminId = ADMIN_A,
-  memberId = MEMBER_A
+  memberId = MEMBER_A,
+  history = []
 ) {
-  world.addChat(groupId, [
-    participant({ _serialized: adminId }, { isAdmin: true }),
-    participant({ _serialized: memberId }),
-  ])
+  return world.addChat(
+    groupId,
+    [
+      participant({ _serialized: adminId }, { isAdmin: true }),
+      participant({ _serialized: memberId }),
+    ],
+    history
+  )
 }
 
 async function send(world, overrides = {}) {
@@ -144,7 +160,7 @@ test('ignores DMs, own messages, and groups that are not enabled', async (t) => 
 
 test('group admins manage the lifecycle while members are denied', async (t) => {
   const world = createWorld(t)
-  addStandardChat(world)
+  const chat = addStandardChat(world)
 
   const denied = await send(world, {
     body: `${COMMAND_PREFIX} groups add`,
@@ -168,6 +184,7 @@ test('group admins manage the lifecycle while members are denied', async (t) => 
     body: `${COMMAND_PREFIX} groups add`,
   })
   assert.deepEqual(addedAgain.replies, ['This group is already enabled.'])
+  assert.equal(chat.fetchCalls.length, 1)
 
   await send(world, {
     author: MEMBER_A,
@@ -297,6 +314,161 @@ test('group admins manage the lifecycle while members are denied', async (t) => 
     'Nothing learned yet. Send some messages in this group first.',
   ])
   assert.equal(world.client.sent.length, 2)
+})
+
+test('groups add imports recent history and is immediately ready to trigger', async (t) => {
+  const world = createWorld(t, { maxMessagesPerGroup: 10 })
+  const chat = addStandardChat(world, GROUP_A, ADMIN_A, MEMBER_A, [
+    {
+      id: { _serialized: 'hist-command' },
+      fromMe: false,
+      body: `${COMMAND_PREFIX} trigger`,
+      timestamp: 10,
+    },
+    {
+      id: { _serialized: 'hist-own' },
+      fromMe: true,
+      body: 'own reply',
+      timestamp: 11,
+    },
+    {
+      id: { _serialized: 'hist-blank' },
+      fromMe: false,
+      body: '   ',
+      timestamp: 12,
+    },
+    {
+      id: { _serialized: 'hist-1' },
+      fromMe: false,
+      body: 'alpha beta',
+      timestamp: 13,
+    },
+    {
+      id: { _serialized: 'hist-2' },
+      fromMe: false,
+      body: 'gamma delta',
+      timestamp: 14,
+    },
+    {
+      id: { _serialized: 'hist-3' },
+      fromMe: false,
+      body: 'gamma epsilon',
+      timestamp: 15,
+    },
+  ])
+
+  const added = await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} groups add`,
+  })
+
+  assert.deepEqual(chat.fetchCalls, [{ limit: 10, fromMe: false }])
+  assert.deepEqual(added.replies, [
+    'Group enabled. Imported 3 recent messages. I will learn from messages here, with a 5% chance to reply automatically.',
+  ])
+  assert.deepEqual(
+    world.storage.loadMessages(GROUP_A).map((message) => message.body),
+    ['alpha beta', 'gamma delta', 'gamma epsilon']
+  )
+  assert.deepEqual(
+    world.storage.loadMessages(GROUP_A).map((message) => message.ts),
+    [13, 14, 15]
+  )
+  assert.equal(world.bot.models.get(GROUP_A).stats().messages, 3)
+
+  const triggered = await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} trigger`,
+  })
+  assert.deepEqual(triggered.replies, [])
+  assert.deepEqual(world.client.sent, [
+    { groupId: GROUP_A, text: 'gamma epsilon' },
+  ])
+})
+
+test('groups add still enables the group when history cannot be read', async (t) => {
+  const world = createWorld(t)
+  const chat = addStandardChat(world)
+  chat.fetchMessages = async () => {
+    throw new Error('history unavailable')
+  }
+
+  const added = await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} groups add`,
+  })
+
+  assert.deepEqual(added.replies, [
+    'Group enabled. Could not read recent messages from WhatsApp. I will learn from messages here, with a 5% chance to reply automatically.',
+  ])
+  assert.equal(world.storage.getGroup(GROUP_A).enabled, true)
+  assert.deepEqual(world.storage.loadMessages(GROUP_A), [])
+
+  await send(world, {
+    author: MEMBER_A,
+    id: { _serialized: 'after-failure' },
+    body: 'live message',
+  })
+  assert.equal(world.bot.models.get(GROUP_A).stats().messages, 1)
+  assert.equal(world.storage.getMessageCount(GROUP_A), 1)
+})
+
+test('resuming a group backfills missed history without duplicating saved messages', async (t) => {
+  const world = createWorld(t)
+  const chat = addStandardChat(world)
+
+  await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} groups add`,
+  })
+  await send(world, {
+    author: MEMBER_A,
+    id: { _serialized: 'live-1' },
+    body: 'saved line',
+  })
+  await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} groups remove`,
+  })
+  assert.equal(world.storage.getMessageCount(GROUP_A), 1)
+
+  chat.history = [
+    {
+      id: { _serialized: 'live-1' },
+      fromMe: false,
+      body: 'saved line',
+      timestamp: 1,
+    },
+    {
+      id: { _serialized: 'missed-1' },
+      fromMe: false,
+      body: 'missed line',
+      timestamp: 2,
+    },
+  ]
+
+  const resumed = await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} groups add`,
+  })
+
+  assert.deepEqual(resumed.replies, [
+    'Group enabled again. Restored 1 saved message and imported 1 recent message.',
+  ])
+  assert.deepEqual(
+    world.storage.loadMessages(GROUP_A).map((message) => message.body),
+    ['saved line', 'missed line']
+  )
+  assert.equal(world.bot.models.get(GROUP_A).stats().messages, 2)
+
+  await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} trigger`,
+  })
+  assert.deepEqual(world.client.sent.at(-1), {
+    groupId: GROUP_A,
+    text: 'missed line',
+  })
 })
 
 test('admin checks support superadmins, $1 ids, and contact fallback', async (t) => {
