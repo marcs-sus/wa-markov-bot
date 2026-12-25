@@ -30,6 +30,8 @@ function createWorld(t, options = {}) {
     {
       DATA_DIR: dataDir,
       MAX_MESSAGES_PER_GROUP: String(options.maxMessagesPerGroup ?? 2000),
+      RATE_LIMIT_MAX_MESSAGES: String(options.rateLimitMaxMessages ?? 20),
+      RATE_LIMIT_WINDOW_SECONDS: String(options.rateLimitWindowSeconds ?? 60),
     },
     dataDir
   )
@@ -716,4 +718,77 @@ test('help is public, groups list is gone, and probability input is validated', 
   assert.deepEqual(unknown.replies, [
     `Unknown command. Use ${COMMAND_PREFIX} help.`,
   ])
+})
+
+test('spam guard caps automatic replies per group while still learning', async (t) => {
+  const world = createWorld(t, { rateLimitMaxMessages: 5 })
+  addStandardChat(world)
+
+  await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} groups add`,
+  })
+  await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} probability 100`,
+  })
+
+  for (let index = 1; index <= 4; index += 1) {
+    await send(world, {
+      author: MEMBER_A,
+      id: { _serialized: `burst-${index}` },
+      body: `burst message ${index}`,
+    })
+  }
+
+  assert.equal(world.storage.getMessageCount(GROUP_A), 4)
+  assert.equal(world.bot.models.get(GROUP_A).stats().messages, 4)
+  assert.equal(world.client.sent.length, 3)
+})
+
+test('spam guard limits manual triggers and throttles limit notices', async (t) => {
+  const world = createWorld(t, { rateLimitMaxMessages: 4 })
+  addStandardChat(world)
+
+  await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} groups add`,
+  })
+  await send(world, {
+    author: MEMBER_A,
+    id: { _serialized: 'manual-seed' },
+    body: 'trigger text',
+  })
+
+  for (let index = 1; index <= 3; index += 1) {
+    await send(world, {
+      author: ADMIN_A,
+      body: `${COMMAND_PREFIX} trigger`,
+    })
+  }
+  assert.equal(world.client.sent.length, 3)
+
+  const limited = await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} trigger`,
+  })
+  assert.match(
+    limited.replies[0],
+    /^Rate limit reached for this group\. Try again in \d+s\.$/
+  )
+  assert.equal(limited.replies.length, 1)
+  assert.equal(world.client.sent.length, 3)
+
+  const limitedAgain = await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} trigger`,
+  })
+  assert.deepEqual(limitedAgain.replies, [])
+  assert.equal(world.client.sent.length, 3)
+
+  const stats = await send(world, {
+    author: ADMIN_A,
+    body: `${COMMAND_PREFIX} stats`,
+  })
+  assert.deepEqual(stats.replies, [])
 })

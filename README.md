@@ -47,6 +47,12 @@ On `groups add`, the bot tries to fetch up to `MAX_MESSAGES_PER_GROUP` recent me
 
 Data is stored unencrypted; protect the data directory with OS permissions (the service uses `UMask=0077`, and the app sets umask `0077`).
 
+## Spam guard
+
+Outbound bot messages are rate-limited per group with an in-memory rolling window. Defaults are `20` messages per `60` seconds (`RATE_LIMIT_MAX_MESSAGES`, `RATE_LIMIT_WINDOW_SECONDS`). The guard counts automatic replies, manual `trigger` sends, command replies, and error replies.
+
+When the limit is reached, excess automatic replies and command replies are dropped, and a warning is logged at most once per window per group. A rate-limited manual `trigger` receives a short notice at most once per window. The limiter is not persisted and resets when the process restarts.
+
 ## Configuration
 
 | Variable                    | Default          | Purpose                                                       |
@@ -54,6 +60,8 @@ Data is stored unencrypted; protect the data directory with OS permissions (the 
 | `DATA_DIR`                  | `./data`         | SQLite databases and WhatsApp Web version cache               |
 | `AUTH_DIR`                  | `./.wwebjs_auth` | `LocalAuth` session directory                                 |
 | `MAX_MESSAGES_PER_GROUP`    | `2000`           | Maximum retained inbound messages and history import limit    |
+| `RATE_LIMIT_MAX_MESSAGES`   | `20`             | Maximum bot messages per group per rolling window             |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60`             | Rolling window for the per-group outbound rate limit          |
 | `PUPPETEER_EXECUTABLE_PATH` | unset            | Chromium/Chrome executable; required in Docker, useful in Nix |
 
 Requirements: **Node.js 24+** and Chromium/Chrome. On first start (or after logout), scan the QR code printed in the logs via WhatsApp → Linked devices.

@@ -3,6 +3,8 @@ import path from 'node:path'
 export const COMMAND_PREFIX = '!markov'
 export const DEFAULT_PROBABILITY = 5
 export const DEFAULT_MAX_MESSAGES_PER_GROUP = 2000
+export const DEFAULT_RATE_LIMIT_MAX_MESSAGES = 20
+export const DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60
 export const MAX_GENERATED_WORDS = 40
 export const GROUP_JID_SUFFIX = '@g.us'
 
@@ -30,6 +32,16 @@ export function loadConfig(env = process.env, cwd = process.cwd()) {
     DEFAULT_MAX_MESSAGES_PER_GROUP,
     'MAX_MESSAGES_PER_GROUP'
   )
+  const rateLimitMaxMessages = parsePositiveInteger(
+    env.RATE_LIMIT_MAX_MESSAGES,
+    DEFAULT_RATE_LIMIT_MAX_MESSAGES,
+    'RATE_LIMIT_MAX_MESSAGES'
+  )
+  const rateLimitWindowSeconds = parsePositiveInteger(
+    env.RATE_LIMIT_WINDOW_SECONDS,
+    DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
+    'RATE_LIMIT_WINDOW_SECONDS'
+  )
 
   return {
     dataDir,
@@ -37,6 +49,8 @@ export function loadConfig(env = process.env, cwd = process.cwd()) {
     webCacheDir: path.join(dataDir, 'wwebjs_cache'),
     executablePath: env.PUPPETEER_EXECUTABLE_PATH?.trim() || undefined,
     maxMessagesPerGroup,
+    rateLimitMaxMessages,
+    rateLimitWindowMs: rateLimitWindowSeconds * 1000,
     pruneBatchSize: Math.min(
       maxMessagesPerGroup,
       Math.max(
