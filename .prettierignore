@@ -1,0 +1,10 @@
+# Ignore artifacts:
+build
+coverage
+
+node_modules/
+package-lock.json
+.wwebjs_auth/
+.wwebjs_cache/
+data/
+coverage/
