@@ -1,0 +1,387 @@
+import {
+  formatProbability,
+  helpText,
+  parseCommand,
+  parseProbability,
+} from './commands.js'
+import { isGroupJid } from './config.js'
+import { MarkovChain } from './markov.js'
+
+function normalizeJid(id) {
+  if (typeof id === 'string') return id
+  if (!id) return null
+  return id._serialized ?? id.$1 ?? null
+}
+
+function messageId(message) {
+  return normalizeJid(message?.id)
+}
+
+function unixSeconds(value) {
+  const number = Number(value)
+  return Number.isFinite(number)
+    ? Math.trunc(number)
+    : Math.floor(Date.now() / 1000)
+}
+
+function pluralize(count, word) {
+  return `${count} ${word}${count === 1 ? '' : 's'}`
+}
+
+export class MarkovBot {
+  constructor({
+    client,
+    storage,
+    config,
+    random = Math.random,
+    logger = console,
+  }) {
+    this.client = client
+    this.storage = storage
+    this.config = config
+    this.random = random
+    this.logger = logger
+    this.models = new Map()
+  }
+
+  bind() {
+    this.client.on('message', (message) => {
+      this.handleMessage(message).catch((error) => {
+        this.logger.error('Failed to process WhatsApp message:', error)
+      })
+    })
+  }
+
+  loadGroups() {
+    this.models.clear()
+    const groups = this.storage.listEnabledGroups()
+    for (const group of groups) {
+      this.models.set(group.groupId, this.#rebuildModel(group.groupId))
+    }
+    return groups.length
+  }
+
+  async handleMessage(message) {
+    if (!message || message.fromMe) return
+
+    const groupId = message.from
+    if (!isGroupJid(groupId)) return
+
+    const command = parseCommand(message.body, this.config.commandPrefix)
+    if (command) {
+      await this.#handleCommand(message, groupId, command)
+      return
+    }
+
+    const group = this.storage.getGroup(groupId)
+    if (!group?.enabled) return
+
+    await this.#learnAndMaybeTrigger(message, groupId, group)
+  }
+
+  async #learnAndMaybeTrigger(message, groupId, group) {
+    const body = typeof message.body === 'string' ? message.body : ''
+    if (body.trim() === '') return
+
+    const waId = messageId(message)
+    if (!waId) return
+
+    const result = this.storage.appendMessage(groupId, {
+      waId,
+      body,
+      ts: unixSeconds(message.timestamp),
+    })
+    if (!result.inserted) return
+
+    let model
+    if (result.pruned > 0 || !this.models.has(groupId)) {
+      model = this.#rebuildModel(groupId)
+      this.models.set(groupId, model)
+    } else {
+      model = this.models.get(groupId)
+      model.addMessage(body)
+    }
+
+    if (!this.#rollTrigger(group.probability)) return
+
+    const text = model.generate(this.random)
+    if (!text) return
+
+    try {
+      await this.client.sendMessage(groupId, text)
+    } catch (error) {
+      this.logger.error(
+        `Failed to send automatic message to ${groupId}:`,
+        error
+      )
+    }
+  }
+
+  async #handleCommand(message, groupId, command) {
+    const prefix = this.config.commandPrefix
+
+    if (command.name === 'help') {
+      await message.reply(helpText(prefix))
+      return
+    }
+
+    const isAdmin = await this.#isGroupAdmin(groupId, message)
+    if (!isAdmin) {
+      await message.reply('Only group admins can use this command.')
+      return
+    }
+
+    switch (command.name) {
+      case 'groups':
+        await this.#handleGroupsCommand(message, groupId, command.args, prefix)
+        return
+      case 'trigger':
+        await this.#handleTriggerCommand(message, groupId, command.args, prefix)
+        return
+      case 'probability':
+        await this.#handleProbabilityCommand(
+          message,
+          groupId,
+          command.args,
+          prefix
+        )
+        return
+      case 'stats':
+        await this.#handleStatsCommand(message, groupId, command.args, prefix)
+        return
+      case 'reset':
+        await this.#handleResetCommand(message, groupId, command.args, prefix)
+        return
+      default:
+        await message.reply(`Unknown command. Use ${prefix} help.`)
+    }
+  }
+
+  async #handleGroupsCommand(message, groupId, args, prefix) {
+    const action = args[0]?.toLowerCase()
+    if (args.length !== 1 || (action !== 'add' && action !== 'remove')) {
+      await message.reply(`Usage: ${prefix} groups add | remove`)
+      return
+    }
+
+    if (action === 'remove') {
+      const result = this.storage.disableGroup(groupId)
+      this.models.delete(groupId)
+
+      if (!result) {
+        await message.reply('This group is not enabled.')
+      } else if (!result.changed) {
+        await message.reply('This group is already disabled.')
+      } else {
+        await message.reply(
+          `Group disabled. Saved history was kept; use ${prefix} reset confirm to delete it.`
+        )
+      }
+      return
+    }
+
+    const result = this.storage.addGroup(groupId)
+    if (result.status === 'already_enabled') {
+      if (!this.models.has(groupId)) {
+        this.models.set(groupId, this.#rebuildModel(groupId))
+      }
+      await message.reply('This group is already enabled.')
+      return
+    }
+
+    const model = this.#rebuildModel(groupId)
+    this.models.set(groupId, model)
+
+    if (result.status === 'resumed') {
+      const count = model.stats().messages
+      await message.reply(
+        count > 0
+          ? `Group enabled again. Restored ${pluralize(count, 'saved message')}.`
+          : 'Group enabled again.'
+      )
+      return
+    }
+
+    await message.reply(
+      `Group enabled. I will learn from messages here, with a ${formatProbability(result.group.probability)} chance to reply automatically.`
+    )
+  }
+
+  async #handleTriggerCommand(message, groupId, args, prefix) {
+    if (args.length !== 0) {
+      await message.reply(`Usage: ${prefix} trigger`)
+      return
+    }
+
+    const group = this.storage.getGroup(groupId)
+    if (!group?.enabled) {
+      await message.reply(
+        `This group is not enabled. Use ${prefix} groups add first.`
+      )
+      return
+    }
+
+    let model = this.models.get(groupId)
+    if (!model) {
+      model = this.#rebuildModel(groupId)
+      this.models.set(groupId, model)
+    }
+
+    const text = model.generate(this.random)
+    if (!text) {
+      await message.reply(
+        'Nothing learned yet. Send some messages in this group first.'
+      )
+      return
+    }
+
+    try {
+      await this.client.sendMessage(groupId, text)
+    } catch (error) {
+      this.logger.error(
+        `Failed to send generated message to ${groupId}:`,
+        error
+      )
+      await message.reply('Failed to send the generated message.')
+    }
+  }
+
+  async #handleProbabilityCommand(message, groupId, args, prefix) {
+    const group = this.storage.getGroup(groupId)
+    if (!group?.enabled) {
+      await message.reply(
+        `This group is not enabled. Use ${prefix} groups add first.`
+      )
+      return
+    }
+
+    if (args.length === 0) {
+      await message.reply(
+        `Trigger probability: ${formatProbability(group.probability)}.`
+      )
+      return
+    }
+
+    const parsed = parseProbability(args)
+    if (!parsed.ok) {
+      await message.reply(parsed.error)
+      return
+    }
+
+    const updated = this.storage.setProbability(groupId, parsed.value)
+    await message.reply(
+      `Trigger probability set to ${formatProbability(updated.probability)}.`
+    )
+  }
+
+  async #handleStatsCommand(message, groupId, args, prefix) {
+    if (args.length !== 0) {
+      await message.reply(`Usage: ${prefix} stats`)
+      return
+    }
+
+    const group = this.storage.getGroup(groupId)
+    if (!group) {
+      await message.reply('This group has no saved data.')
+      return
+    }
+
+    const stored = this.storage.getMessageCount(groupId)
+    const lines = [
+      `Status: ${group.enabled ? 'enabled' : 'disabled'}`,
+      `Saved messages: ${stored}/${this.config.maxMessagesPerGroup}`,
+      `Trigger probability: ${formatProbability(group.probability)}`,
+    ]
+
+    if (group.enabled) {
+      const model = this.models.get(groupId)
+      if (model) {
+        const stats = model.stats()
+        lines.push(
+          `Vocabulary: ${pluralize(stats.vocabulary, 'word')}`,
+          `Markov states: ${stats.states}`,
+          `Transitions: ${stats.transitions}`
+        )
+      }
+    }
+
+    await message.reply(lines.join('\n'))
+  }
+
+  async #handleResetCommand(message, groupId, args, prefix) {
+    const confirmed = args.length === 1 && args[0].toLowerCase() === 'confirm'
+    if (!confirmed) {
+      await message.reply(
+        `This deletes all saved messages and learned context for this group. Use ${prefix} reset confirm to proceed.`
+      )
+      return
+    }
+
+    const result = this.storage.resetGroup(groupId)
+    if (!result.existed) {
+      await message.reply('This group has no saved messages.')
+      return
+    }
+
+    if (result.group.enabled) {
+      this.models.set(groupId, this.#newModel())
+    } else {
+      this.models.delete(groupId)
+    }
+
+    await message.reply(
+      'Saved messages and learned context were deleted for this group.'
+    )
+  }
+
+  async #isGroupAdmin(groupId, message) {
+    const chat = await this.client.getChatById(groupId)
+    if (!chat?.isGroup || !Array.isArray(chat.participants)) return false
+
+    const senderIds = new Set()
+    const addSenderId = (id) => {
+      const normalized = normalizeJid(id)
+      if (normalized) senderIds.add(normalized)
+    }
+    const findParticipant = () =>
+      chat.participants.find((participant) =>
+        senderIds.has(normalizeJid(participant?.id))
+      )
+
+    addSenderId(message.author)
+    let participant = findParticipant()
+
+    if (!participant && typeof message.getContact === 'function') {
+      try {
+        const contact = await message.getContact()
+        addSenderId(contact?.id)
+        if (contact?.number) senderIds.add(`${contact.number}@c.us`)
+        participant = findParticipant()
+      } catch {
+        // Contact lookup is a best-effort fallback for LID-addressed groups.
+      }
+    }
+
+    return Boolean(
+      participant && (participant.isAdmin || participant.isSuperAdmin)
+    )
+  }
+
+  #newModel() {
+    return new MarkovChain({ maxWords: this.config.maxGeneratedWords })
+  }
+
+  #rebuildModel(groupId) {
+    const model = this.#newModel()
+    for (const saved of this.storage.loadMessages(groupId)) {
+      model.addMessage(saved.body)
+    }
+    return model
+  }
+
+  #rollTrigger(probability) {
+    if (probability <= 0) return false
+    if (probability >= 100) return true
+    return this.random() * 100 < probability
+  }
+}
